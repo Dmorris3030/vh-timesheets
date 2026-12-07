@@ -493,6 +493,7 @@ async function vhRestore(at){
 function vhSignedOutBanner(){
   if(auth.user)return '';
   const known=!!(mi&&auth.account);
+  if(known&&auth.expired)return '<div style="background:#fef2f2;border:1.5px solid #dc2626;color:#991b1b;border-radius:12px;padding:12px 14px;margin-bottom:12px;display:flex;align-items:center;gap:12px"><i class="ti ti-user-off" style="font-size:24px;flex-shrink:0"></i><div style="flex:1;font-size:13.5px"><strong>Your sign-in has expired.</strong> Your time is safe on this device, but it cannot be sent or backed up until you sign in again.</div><button class="btn btn-sm btn-p" style="flex-shrink:0" onclick="vhReSignIn()">Sign in</button></div>';
   return '<div style="background:#fef2f2;border:1.5px solid #dc2626;color:#991b1b;border-radius:12px;padding:12px 14px;margin-bottom:12px;display:flex;align-items:center;gap:12px"><i class="ti ti-user-off" style="font-size:24px;flex-shrink:0"></i><div style="flex:1;font-size:13.5px"><strong>'+(known?'Your sign-in could not be confirmed.':'You are not signed in.')+'</strong> Time you enter is kept on this device only. It cannot be sent or backed up until '+(known?'the app reaches the server. Check your signal and try again.':'you sign in.')+'</div><button class="btn btn-sm btn-p" style="flex-shrink:0" onclick="'+(known?'vhRetrySignIn()':'signIn()')+'">'+(known?'Try again':'Sign in')+'</button></div>';
 }
 async function vhRetrySignIn(){toast('Checking\u2026','');try{await onIn(auth.account);}catch(e){}render();if(!auth.user)toast('Still no connection to the server.','error');}
@@ -648,7 +649,7 @@ async function initApp(){
   }catch(e){console.warn(e);}
   initWeeks();updUC();updNav();render();updBadge();
 }
-const VH_BUILD='2026-11-25.45';
+const VH_BUILD='2026-12-07.46';
 console.log('[VH] Timesheets build',VH_BUILD);
 let __vhAuthToastAt=0;
 // interactive=true only from a user-initiated action: saves drafts, then allows the MSAL
@@ -656,10 +657,11 @@ let __vhAuthToastAt=0;
 // never a surprise full-page redirect from a timer.
 async function getTok(interactive){
   if(!mi||!auth.account)return null;
-  try{const r=await mi.acquireTokenSilent({scopes:SCOPES,account:auth.account});return r.accessToken;}
+  try{const r=await mi.acquireTokenSilent({scopes:SCOPES,account:auth.account});auth.expired=false;return r.accessToken;}
   catch(e){
     if(e instanceof msal.InteractionRequiredAuthError){
-      if(interactive){try{saveDraftSilent();}catch(_){/*noop*/}await mi.acquireTokenRedirect({scopes:SCOPES,account:auth.account});}
+      auth.expired=true;
+      if(interactive){vhSubUndo();try{saveDraftSilent();}catch(_){/*noop*/}await mi.acquireTokenRedirect({scopes:SCOPES,account:auth.account});}
       else if(Date.now()-__vhAuthToastAt>60000){__vhAuthToastAt=Date.now();setSS('err');toast('Session expired — open the app menu and sign in again to sync.','error');}
     }
     return null;
@@ -704,6 +706,29 @@ async function vhPost(tok,url,fields){
   }
   return null;
 }
+function vhSubUndo(){const p=window.__vhSubPrev;if(!p)return;try{const w=S.weeks[p.iso];if(w)Object.assign(w,p.prev);}catch(e){}window.__vhSubPrev=null;}
+// Sign in again after an expired sign-in. Time is saved first, and the app comes back to the same screen.
+async function vhReSignIn(resumeIso){
+  if(!mi){toast('Still loading...','error');return;}
+  vhSubUndo();try{saveDraftSilent();}catch(e){}
+  try{if(resumeIso)sessionStorage.setItem('vh_resume_submit',resumeIso);}catch(e){}
+  if(auth.account)await mi.acquireTokenRedirect({scopes:SCOPES,account:auth.account});else await mi.loginRedirect({scopes:SCOPES,prompt:'select_account'});
+}
+// Before a submit: a working sign-in and a known user, checked while the week is still a draft.
+// Returns 'ok', 'signin' (sign-in expired or missing) or 'offline' (could not reach the server).
+async function vhSubmitReady(){
+  if(!mi||!auth.account)return 'signin';
+  let tok=null;
+  try{tok=(await mi.acquireTokenSilent({scopes:SCOPES,account:auth.account})).accessToken;auth.expired=false;}
+  catch(e){if(e instanceof msal.InteractionRequiredAuthError){auth.expired=true;return 'signin';}return 'offline';}
+  if(!tok)return 'offline';
+  if(!auth.user||!auth.user.email){
+    try{const r=await fetch('https://graph.microsoft.com/v1.0/me',{headers:{Authorization:'Bearer '+tok}});if(!r.ok)return 'offline';const d=await r.json();if(!d.userPrincipalName)return 'offline';
+      auth.user={name:d.displayName||d.userPrincipalName,email:d.userPrincipalName,initials:(d.displayName||'U').split(' ').map(p=>p[0]).join('').slice(0,2).toUpperCase()};updUC();}
+    catch(e){return 'offline';}
+  }
+  return 'ok';
+}
 async function signIn(){if(!mi){toast('Still loading...','error');return;}await mi.loginRedirect({scopes:SCOPES,prompt:'select_account'});}
 async function signOut(){const ac=auth.account;auth={user:null,isAdmin:false,account:null};updUC();updNav();setSS('off');render();if(mi&&ac)await mi.logoutRedirect({account:ac});}
 async function onIn(account){
@@ -712,7 +737,9 @@ async function onIn(account){
     const em=(d.userPrincipalName||'').toLowerCase();
     auth.user={name:d.displayName||d.userPrincipalName,email:d.userPrincipalName,initials:(d.displayName||'U').split(' ').map(p=>p[0]).join('').slice(0,2).toUpperCase()};
     auth.isAdmin=S.adminEmails.map(e=>e.toLowerCase()).includes(em);
-    updUC();updNav();setSS('busy');await loadSP(true);render();startAutoSave();
+    updUC();updNav();setSS('busy');await loadSP(true);
+    try{const rs=sessionStorage.getItem('vh_resume_submit');if(rs){sessionStorage.removeItem('vh_resume_submit');const w=S.weeks[rs];if(w&&(w.status==='draft'||w.status==='returned')){S.currentWeek=rs;cp='review';setTimeout(function(){toast('Signed in. Your time is still here \u2014 tap Submit for approval to send it.','success');},1200);}}}catch(e){}
+    render();startAutoSave();
     setTimeout(function(){vhBackupOffer(false);},1500);
     toast('Signed in as '+auth.user.name+(auth.isAdmin?' · Admin':''),'success');
   }catch(e){console.error(e);}
@@ -928,7 +955,8 @@ function _writeDrafts(){
       // A blank week that was created before the stored time was ever read must not replace it.
       if(!window.__vhDraftsRead&&vhWkPristine(wk)&&drafts[iso]&&!vhWkPristine(drafts[iso]))return;
       drafts[iso]=wk;
-    }else delete drafts[iso]; // submitted or approved: no longer a draft
+    }else if(window.__vhSubPrev&&window.__vhSubPrev.iso===iso){drafts[iso]=Object.assign({},wk,window.__vhSubPrev.prev);} // being sent right now: keep it as it was until the send is confirmed
+    else delete drafts[iso]; // submitted or approved: no longer a draft
   });
   vhSnapPut(prev,false); // keep the copy we are about to replace
   localStorage.setItem('vhts_drafts',JSON.stringify(drafts));
@@ -4233,15 +4261,24 @@ async function subTS(){
   const mgrs=[S.managers[parseInt(sel.value)]];if(!mgrs[0]){toast('Invalid manager selection.','error');return;}
   const btn=document.querySelector('button[onclick*="subTS"]');
   if(btn){btn.disabled=true;btn.dataset.prevText=btn.textContent;btn.textContent='Submitting...';}
+  try{saveDraftSilent();}catch(e){}
+  const ready=await vhSubmitReady();
+  if(ready!=='ok'){
+    if(ready==='signin'){toast('Your sign-in has expired. Your time is saved on this device. Sign in, then tap Submit again.','error');const isoR=S.currentWeek;setTimeout(function(){vhReSignIn(isoR);},1800);return;}
+    toast('Submit failed \u2014 nothing was sent and your time is still here. Check your signal and try again.','error');render();return;
+  }
   vhPruneOrphans(wk);
-  const prev={status:wk.status,submittedBy:wk.submittedBy,submittedAt:wk.submittedAt,returnedAt:wk.returnedAt,assignedManager:wk.assignedManager};
+  const prev={status:wk.status,submittedBy:wk.submittedBy,submittedAt:wk.submittedAt,returnedAt:wk.returnedAt,assignedManager:wk.assignedManager,comments:wk.comments,submitterName:wk.submitterName};
+  window.__vhSubPrev={iso:S.currentWeek,prev:prev};
   wk.status='submitted';wk.submittedBy=by;wk.submittedAt=new Date().toISOString();wk.comments=document.getElementById('sn').value;wk.returnedAt='';
   wk.assignedManager=mgrs[0].email; // Store which manager this is assigned to
   wk.submitterName=(auth.user&&auth.user.name)||by; // the foreman's account name: names the folder their timesheet files go in
   // 1. The manager-facing submission is the source of truth — it must land or nothing counts.
-  const okSP=await saveSP();
+  let okSP=false;try{okSP=await saveSP();}catch(e){console.error('submit',e);okSP=false;}
+  window.__vhSubPrev=null;
   if(!okSP){
     Object.assign(wk,prev); // roll the week back to its pre-submit state
+    try{saveDraftSilent();}catch(e){}
     if(btn){btn.disabled=false;btn.textContent=btn.dataset.prevText||'Submit';}
     toast('Submit failed — nothing was sent. Check your signal and try again.','error');
     render();return;
