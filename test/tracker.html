@@ -139,7 +139,7 @@ const FALLBACK_ADMINS=['dmorris@valentiheld.com','abewley@valentiheld.com','jroe
 const SCOPE_LIST_NAME='JobScope';
 const STATUS_LIST_NAME='TrackerStatus';
 const PHASE_LABELS={'300':'Earth — Mass','310':'Earth — Finish','400':'Storm','410':'Yard drains','450':'Subsurface drain','500':'Sanitary','600':'Water'};
-const VH_TRK_BUILD='2026-11-25.49';
+const VH_TRK_BUILD='2026-12-07.50';
 const OFFICE=/production\.html/i.test(location.pathname);
 const OFFICE_HIDE={'410':1};
 function ofShow(p){return !(OFFICE&&OFFICE_HIDE[p]);}
@@ -2210,6 +2210,11 @@ const EW_PH={'300':{label:'Mass earthwork',unit:'CY',q:'bidCY',c:'bidCost'},'310
 function ewUrl(){return 'https://graph.microsoft.com/v1.0/drives/'+EW_DRIVE+'/root:/'+EW_FILE.split('/').map(encodeURIComponent).join('/');}
 function money(n){return (n<0?'-':'')+'$'+Math.abs(Math.round(n)).toLocaleString();}
 function money2(n){return isFinite(n)?'$'+n.toFixed(2):'\u2014';}
+function ewLatest(items){
+  const last={};
+  items.forEach(function(i){const f=i.fields||{};if(!f.WeekIso||!f.SubmittedBy||!f.SubmittedAt)return;const k=f.WeekIso+'|'+String(f.SubmittedBy).toLowerCase();if(!last[k]||f.SubmittedAt>last[k])last[k]=f.SubmittedAt;});
+  return items.filter(function(i){const f=i.fields||{};if(!f.WeekIso||!f.SubmittedBy||!f.SubmittedAt)return true;return f.SubmittedAt===last[f.WeekIso+'|'+String(f.SubmittedBy).toLowerCase()];});
+}
 async function loadEarth(quiet){
   if(S.earthLoading)return;S.earthLoading=true;
   try{
@@ -2222,9 +2227,10 @@ async function loadEarth(quiet){
     let setup={rates:{},eqMap:{},jobs:{}};
     if(sr.ok){try{const d=await sr.json();if(d&&typeof d==='object')setup=Object.assign(setup,d);}catch(e){}}
     else if(sr.status!==404)throw new Error('setup file '+sr.status);
-    const rows=tj.map(i=>i.fields).filter(f=>f&&EW_PH[String(f.Phase||'').trim()]);
+    const tj2=ewLatest(tj);
+    const rows=tj2.map(i=>i.fields).filter(f=>f&&EW_PH[String(f.Phase||'').trim()]);
     let folders=null;try{folders=await pkJobList(tok);}catch(e){console.warn('job folders',e);}
-    S.earth={rows,setup,folders,all:tj.map(i=>i.fields).filter(f=>f&&f.Jobnumber)};
+    S.earth={rows,setup,folders,all:tj2.map(i=>i.fields).filter(f=>f&&f.Jobnumber),dropped:tj.length-tj2.length};
   }catch(e){console.warn('loadEarth',e);toast('Earthwork load failed: '+e.message,'err');S.earth={rows:[],setup:{rates:{},eqMap:{},jobs:{}},err:e.message};}
   finally{S.earthLoading=false;if(!quiet)render();}
 }

@@ -649,7 +649,7 @@ async function initApp(){
   }catch(e){console.warn(e);}
   initWeeks();updUC();updNav();render();updBadge();
 }
-const VH_BUILD='2026-12-07.46';
+const VH_BUILD='2026-12-07.47';
 console.log('[VH] Timesheets build',VH_BUILD);
 let __vhAuthToastAt=0;
 // interactive=true only from a user-initiated action: saves drafts, then allows the MSAL
@@ -687,6 +687,16 @@ async function vhGetList(tok,listName){
   }catch(e){console.warn('vhGetList:',e);return null;}
 }
 // DELETE with one retry; 404 counts as success (row already gone)
+async function vhAllPages(tok,url){
+  const out=[];let u=url,n=0;
+  while(u){
+    if(++n>80)throw new Error('too many pages');
+    const r=await fetch(u,{headers:{Authorization:'Bearer '+tok,'Prefer':'HonorNonIndexedQueriesWarningMayFailRandomly'}});
+    if(!r.ok)throw new Error('query '+r.status);
+    const j=await r.json();(j.value||[]).forEach(function(i){out.push(i);});u=j['@odata.nextLink']||null;
+  }
+  return out;
+}
 async function vhDel(tok,siteId,listId,id){
   for(let a=0;a<2;a++){
     try{const r=await fetch(`https://graph.microsoft.com/v1.0/sites/${siteId}/lists/${listId}/items/${id}`,{method:'DELETE',headers:{Authorization:'Bearer '+tok}});if(r.ok||r.status===404)return true;}catch(e){/*retry*/}
@@ -3429,9 +3439,9 @@ async function _submitProductionToSPImpl(wk, silent){
       const startIso=startD.toISOString().split('T')[0];
       try{
         const filt=encodeURIComponent(`fields/Foreman eq '${foremanName.replace(/'/g,"''")}' and fields/Date ge '${startIso}T00:00:00Z' and fields/Date le '${weekEnd}T23:59:59Z'`);
-        const existR=await fetch(`https://graph.microsoft.com/v1.0/sites/${L.siteId}/lists/${L.listId}/items?$filter=${filt}&$top=999`,{headers:{Authorization:'Bearer '+tok,'Prefer':'HonorNonIndexedQueriesWarningMayFailRandomly'}});
-        if(!existR.ok)throw new Error('query '+existR.status);
-        const existData=await existR.json();
+        const existData={value:await vhAllPages(tok,`https://graph.microsoft.com/v1.0/sites/${L.siteId}/lists/${L.listId}/items?$filter=${filt}&$top=999`)};
+        
+        
         oldIds=(existData.value||[]).map(i=>i.id);
       }catch(e){console.warn('Field Data pre-query failed — aborting to avoid duplicates:',e);return{ok:false,reason:'query'};}
     }
@@ -3608,9 +3618,9 @@ async function _submitJobLinesToSPImpl(wk, silent){
     let oldIds=[];
     try{
       const filt=encodeURIComponent(`fields/WeekIso eq '${weekIso}' and fields/SubmittedBy eq '${String(submittedBy).replace(/'/g,"''")}'`);
-      const existR=await fetch(`https://graph.microsoft.com/v1.0/sites/${L.siteId}/lists/${L.listId}/items?$filter=${filt}&$top=999`,{headers:{Authorization:'Bearer '+tok,'Prefer':'HonorNonIndexedQueriesWarningMayFailRandomly'}});
-      if(!existR.ok)throw new Error('query '+existR.status);
-      const existData=await existR.json();
+      const existData={value:await vhAllPages(tok,`https://graph.microsoft.com/v1.0/sites/${L.siteId}/lists/${L.listId}/items?$filter=${filt}&$top=999`)};
+      
+      
       oldIds=(existData.value||[]).map(i=>i.id);
     }catch(e){console.warn('JobLines pre-query failed — aborting to avoid duplicates:',e);return{ok:false,reason:'query'};}
     // 2. Build every payload before touching the list. Employee lookup goes through empById
