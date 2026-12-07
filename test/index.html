@@ -641,6 +641,7 @@ async function fuSend(tok,rec){
 async function initApp(){
   // Stored time first, and on screen straight away: sign-in can be slow or fail on a weak signal.
   vhLoadLocalDrafts();
+  try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(function(){});}catch(e){}
   try{initWeeks();updNav();render();}catch(e){console.warn(e);}
   try{mi=new msal.PublicClientApplication(MCFG);await mi.initialize();
     const rsp=await mi.handleRedirectPromise();
@@ -649,7 +650,7 @@ async function initApp(){
   }catch(e){console.warn(e);}
   initWeeks();updUC();updNav();render();updBadge();
 }
-const VH_BUILD='2026-12-07.47';
+const VH_BUILD='2026-12-07.48';
 console.log('[VH] Timesheets build',VH_BUILD);
 let __vhAuthToastAt=0;
 // interactive=true only from a user-initiated action: saves drafts, then allows the MSAL
@@ -939,7 +940,7 @@ async function saveAllSubmittedSP(){
             return p[0]===k && (p[1]||'').toLowerCase()===myEmail;
           });
           const key=matchKey||(k+':'+(wk.submittedBy||auth.user?.email||'unknown')+':'+(wk.assignedManager||''));
-          existing.submissions[key]=wk;
+          if(!matchKey||vhAct(wk)>=vhAct(existing.submissions[matchKey]))existing.submissions[key]=wk;
         }
       });
       existing.managers=S.managers;existing.adminEmails=S.adminEmails;existing.settings=S.settings;existing.customEmployees=S.customEmployees||[];existing.hiddenEmployees=S.hiddenEmployees||[];existing.photoRecipients=S.photoRecipients||[];existing.phaseLabels=S.phaseLabels||{};
@@ -975,19 +976,34 @@ function _writeDrafts(){
 function saveDraft(){
   try{
     _writeDrafts();
-    setSS('ok');toast('Draft saved.','success');
-  }catch(e){toast('Could not save draft: '+e.message,'error');}
+    vhStoreGood();setSS('ok');toast('Draft saved.','success');
+  }catch(e){vhStoreFail(e);if(window.__vhStoreBad)toast('Could not save draft: '+e.message,'error');}
 }
 // Persist edits to localStorage without UI noise — used by the auto-save-on-edit path so a
 // foreman never loses changes to a returned/draft sheet if they close before resubmitting.
-function saveDraftSilent(){try{_writeDrafts();}catch(e){}}
+function saveDraftSilent(){try{_writeDrafts();vhStoreGood();}catch(e){vhStoreFail(e);}}
+function vhStoreGood(){if(!window.__vhStoreBad)return;window.__vhStoreBad=false;const b=document.getElementById('vh-store-bad');if(b)b.remove();}
+// Storing time on this device failed (usually storage full): free the app's own caches and try again;
+// if it still fails, keep a copy in the device backup and put a warning on screen that stays.
+function vhStoreFail(err){
+  console.error('draft store failed',err);
+  try{['vhts_structs','vhts_scope','vhts_jobloc','vhts_ewsetup2','vhts_ewsetup'].forEach(function(k){try{localStorage.removeItem(k);}catch(e){}});_writeDrafts();vhStoreGood();return;}catch(e2){}
+  try{const arc=JSON.parse(localStorage.getItem('vhts_sent')||'{}');const ks=Object.keys(arc).sort();if(ks.length>2){ks.slice(0,ks.length-2).forEach(function(k){delete arc[k];});localStorage.setItem('vhts_sent',JSON.stringify(arc));_writeDrafts();vhStoreGood();return;}}catch(e3){}
+  window.__vhStoreBad=true;
+  try{const d={};Object.keys(S.weeks).forEach(function(iso){const w=S.weeks[iso];if(iso.indexOf(':')<0&&w&&(w.status==='draft'||w.status==='returned'))d[iso]=w;});
+    const str=JSON.stringify(d);vhSnapDb().then(function(db){const tx=db.transaction('snaps','readwrite');tx.objectStore('snaps').put({at:new Date().toISOString(),data:str});}).catch(function(){});}catch(e4){}
+  if(!document.getElementById('vh-store-bad')){const el=document.createElement('div');el.id='vh-store-bad';
+    el.style.cssText='position:fixed;left:0;right:0;top:0;z-index:9999;background:#b91c1c;color:#fff;padding:calc(10px + env(safe-area-inset-top)) 14px 10px;font-size:14.5px;font-weight:600;line-height:1.35;text-align:center';
+    el.textContent='This device could not save your time (storage is full). Keep the app open, submit your time now if you can, and call the office before closing it.';
+    document.body.appendChild(el);}
+}
 let _dsTimer=null;
 function saveDraftSoon(){clearTimeout(_dsTimer);_dsTimer=setTimeout(saveDraftSilent,500);}
 
 // Save settings + submitted weeks to SharePoint (shared).
 // Returns true on success. Uses driveItem eTag + If-Match so two foremen submitting at the
 // same moment can no longer overwrite each other's week (the loser re-reads and re-merges).
-async function saveSP(){
+async function saveSP(forceIso){
   const tok=await getTok(true);if(!tok){toast('Sign in to sync.','error');return false;}setSS('busy');
   const base=`https://graph.microsoft.com/v1.0/sites/${SITE_ID}/drive/root:/${SFN}`;
   for(let attempt=0;attempt<3;attempt++){
@@ -1019,7 +1035,7 @@ async function saveSP(){
             return p[0]===iso && (p[1]||'').toLowerCase()===myEmailLC;
           });
           const freshest=mine.reduce((a,ek)=>Math.max(a,vhAct(existing.submissions[ek])),0);
-          if(vhAct(wk)>=freshest){
+          if(vhAct(wk)>=freshest||iso===forceIso){
             mine.forEach(ek=>{delete existing.submissions[ek];});
             const key=iso+':'+(auth.user?.email||'unknown')+':'+(wk.assignedManager||'');
             existing.submissions[key]=wk;
@@ -1036,6 +1052,18 @@ async function saveSP(){
       const r=await fetch(base+':/content',{method:'PUT',headers:hdrs,body:JSON.stringify(existing)});
       if(r.status===412){console.warn('saveSP: concurrent write detected, re-reading (attempt '+(attempt+1)+')');continue;}
       if(!r.ok){const txt=await r.text();throw new Error(r.status+': '+txt.slice(0,100));}
+      if(forceIso&&S.weeks[forceIso]){
+        // Read it back: the week must be on the server exactly as sent before anything is cleared here.
+        let seen=null;
+        try{const rv=await fetch(base+':/content',{headers:{Authorization:'Bearer '+tok},cache:'no-store'});
+          if(rv.ok){const dv=await rv.json();const want=S.weeks[forceIso].submittedAt;
+            seen=Object.keys((dv&&dv.submissions)||{}).some(ek=>{const p=ek.split(':');return p[0]===forceIso&&(p[1]||'').toLowerCase()===myEmailLC&&dv.submissions[ek]&&dv.submissions[ek].submittedAt===want;});}
+        }catch(e){console.warn('saveSP read-back:',e);}
+        if(seen===false){console.warn('saveSP: sent week missing on read-back (attempt '+(attempt+1)+')');
+          if(attempt<2){await new Promise(x=>setTimeout(x,700));continue;}
+          setSS('err');toast('The server did not confirm your timesheet. Nothing was cleared — try again.','error');return false;}
+        if(seen===null){setSS('err');toast('Could not confirm the server has your timesheet. Nothing was cleared — check your signal and try again.','error');return false;}
+      }
       setSS('ok');return true;
     }catch(e){setSS('err');toast('Sync failed: '+e.message,'error');console.error('saveSP:',e);return false;}
   }
@@ -1114,7 +1142,9 @@ async function loadSP(surface){
             }
             returnedIsos.push(iso);
           } else {
-            S.weeks[iso]=wk;
+            const memD=memActive[iso];
+            if(memD&&memD.pulledFrom&&memD.pulledFrom===(wk.submittedAt||'')&&!vhWkPristine(memD)){S.weeks[iso]=memD;}
+            else S.weeks[iso]=wk;
           }
         } else if(isForMe||auth.isAdmin){
           // I'm the assigned manager, or admin viewing all — store under FULL composite key
@@ -4284,7 +4314,7 @@ async function subTS(){
   wk.assignedManager=mgrs[0].email; // Store which manager this is assigned to
   wk.submitterName=(auth.user&&auth.user.name)||by; // the foreman's account name: names the folder their timesheet files go in
   // 1. The manager-facing submission is the source of truth — it must land or nothing counts.
-  let okSP=false;try{okSP=await saveSP();}catch(e){console.error('submit',e);okSP=false;}
+  let okSP=false;try{okSP=await saveSP(S.currentWeek);}catch(e){console.error('submit',e);okSP=false;}
   window.__vhSubPrev=null;
   if(!okSP){
     Object.assign(wk,prev); // roll the week back to its pre-submit state
@@ -4312,7 +4342,17 @@ async function subTS(){
     toast('Submitted to manager. Reporting sync had an issue — it will retry automatically.','');
   }
 }
-function rToDraft(){const wk=S.weeks[S.currentWeek];wk.status='draft';wk.submittedBy='';wk.submittedAt='';saveSP();updBadge();render();toast('Returned to draft.','success');}
+async function rToDraft(){
+  const iso=S.currentWeek;const wk=S.weeks[iso];if(!wk||window.__vhPulling)return;
+  window.__vhPulling=true;
+  try{
+    const res=await removeFromSP(iso,auth.user&&auth.user.email,{notApproved:true});
+    if(res==='approved'){toast('This week is already approved. Ask your manager to return it if it needs a change.','error');try{await loadSP();}catch(e){}render();return;}
+    if(res!==true){toast('Could not pull it back — nothing was changed. Check your signal and try again.','error');return;}
+    wk.pulledFrom=wk.submittedAt||'';wk.status='draft';wk.submittedBy='';wk.submittedAt='';
+    saveDraftSilent();updBadge();render();toast('Returned to draft. Make your changes, then submit again.','success');
+  }finally{window.__vhPulling=false;}
+}
 function rApproval(){
   const myEmail=(auth.user?.email||'').toLowerCase();
   // Foreign subs assigned to me (composite-keyed) — what I need to approve
@@ -4564,20 +4604,27 @@ async function tsfCatchUp(){
   }catch(e){console.warn('tsfCatchUp',e);}
   finally{window.__tsfBusy=false;}
 }
-function appWkK(key){const wk=S.weeks[key];if(!wk)return;const n=auth.user?auth.user.name:prompt('Your name:');if(!n)return;
+async function appWkK(key){const wk=S.weeks[key];if(!wk)return;const n=auth.user?auth.user.name:prompt('Your name:');if(!n)return;
+  const pv={status:wk.status,approvedBy:wk.approvedBy,approvedAt:wk.approvedAt};
   wk.status='approved';wk.approvedBy=n;wk.approvedAt=new Date().toISOString();
-  saveAllSubmittedSP();updBadge();render();toast('Approved!','success');setTimeout(tsfCatchUp,1500);}
+  updBadge();render();
+  if((await saveAllSubmittedSP())!==true){Object.assign(wk,pv);updBadge();render();toast('Not saved — the approval did not go through. Check your signal and try again.','error');return;}
+  updBadge();render();toast('Approved!','success');setTimeout(tsfCatchUp,1500);}
 function vhRvJump(eid){const c=document.getElementById('rv-'+eid);if(!c)return;c.scrollIntoView({behavior:'smooth',block:'start'});c.style.transition='box-shadow .3s';c.style.boxShadow='0 0 0 3px #f59e0b';setTimeout(function(){c.style.boxShadow='';},2000);}
-function retWkK(key,pre){const wk=S.weeks[key];if(!wk)return;
+async function retWkK(key,pre){const wk=S.weeks[key];if(!wk)return;
   let seed='';if(pre){try{seed=vhCheckWeek(wk,key.split(':')[0],true,key).slice(0,6).map(function(f){return f.who+(f.day?' '+f.day:'')+': '+f.msg;}).join(' | ');}catch(e){}}
   const r=prompt('Reason for returning (edit as needed):',seed);if(r===null)return;
+  const pv={status:wk.status,returnedAt:wk.returnedAt,comments:wk.comments};
   wk.status='returned';wk.returnedAt=new Date().toISOString();if(r)wk.comments=(wk.comments||'')+'\nReturned: '+r;
-  saveAllSubmittedSP();updBadge();render();toast('Returned to foreman — they\'ll land on it next time they open the app.','success');setTimeout(tsfCatchUp,1500);}
-function adminDeleteSubmissionK(key){
+  updBadge();render();
+  if((await saveAllSubmittedSP())!==true){Object.assign(wk,pv);updBadge();render();toast('Not saved — the return did not go through. Check your signal and try again.','error');return;}
+  updBadge();render();toast('Returned to foreman — they\'ll land on it next time they open the app.','success');setTimeout(tsfCatchUp,1500);}
+async function adminDeleteSubmissionK(key){
   if(!confirm('Delete this timesheet from SharePoint? This cannot be undone.'))return;
   const p=key.split(':');
+  if(!p[1]){toast('This timesheet has no foreman on it — it was not deleted.','error');return;}
+  if((await removeFromSP(p[0],p[1]))!==true){toast('Could not delete — nothing was changed. Check your signal and try again.','error');return;} // this foreman's record for that week only
   delete S.weeks[key];
-  removeFromSP(p[0],p[1]); // delete this foreman's record for that week only
   updBadge();render();toast('Timesheet deleted.','success');
 }
 // Admin-only: move a submitted foreman timesheet to the correct week.
@@ -4629,9 +4676,10 @@ async function adminMoveDo(key){
   S.weeks[newKey]=moved;
   closeM();toast('Moving timesheet…','success');
   try{
-    await saveAllSubmittedSP();          // writes the moved sheet under the new week key
-    await removeFromSP(srcIso,foreman);  // removes the old week's copy for this foreman
-    updBadge();render();toast('Moved to '+fw(t)+'.','success');
+    const savedMv=await saveAllSubmittedSP();          // writes the moved sheet under the new week key
+    if(savedMv!==true){delete S.weeks[newKey];S.weeks[key]=wk;updBadge();render();toast('Move failed — nothing was changed. Check your signal and try again.','error');return;}
+    const goneMv=await removeFromSP(srcIso,foreman);  // removes the old week's copy for this foreman
+    updBadge();render();toast(goneMv===true?'Moved to '+fw(t)+'.':'Moved to '+fw(t)+', but the old week\'s copy is still there — delete it from the old week.',goneMv===true?'success':'error');
   }catch(e){console.error('adminMoveDo:',e);toast('Move failed — refresh and verify in SharePoint.','error');}
 }
 // Foreman-facing: move your OWN draft or returned timesheet to the correct week.
@@ -4750,26 +4798,24 @@ function rSettings(){let h=`<div class="pg"><div class="ph"><h1>Settings</h1></d
   }
   h+=`</div>`;document.getElementById('mc').innerHTML=h;
 }
-function clearExport(k){
+async function clearExport(k){
   if(!confirm('Remove this export from the list? The timesheet data will be deleted from SharePoint.'))return;
   const p=k.split(':');
+  // One foreman's record only (a key with no foreman is my own week)
+  if((await removeFromSP(p[0],p[1]||(auth.user&&auth.user.email)))!==true){toast('Could not clear it — nothing was changed. Check your signal and try again.','error');return;}
   delete S.weeks[k];
-  // If composite key, remove the specific foreman's record; else remove all for that week
-  if(p.length>=2 && p[1])removeFromSP(p[0],p[1]);
-  else removeFromSP(p[0]);
   render();toast('Export cleared.','success');
 }
 
-function clearAllExports(){
+async function clearAllExports(){
   if(!confirm('Clear all downloaded exports? This removes all approved timesheets from SharePoint.'))return;
   const approved=Object.entries(S.weeks).filter(([,w])=>w.status==='approved').map(([k])=>k);
-  approved.forEach(k=>{
+  let bad=0;
+  for(const k of approved){
     const p=k.split(':');
-    delete S.weeks[k];
-    if(p.length>=2 && p[1])removeFromSP(p[0],p[1]);
-    else removeFromSP(p[0]);
-  });
-  render();toast('All exports cleared.','success');
+    if((await removeFromSP(p[0],p[1]||(auth.user&&auth.user.email)))===true)delete S.weeks[k];else bad++;
+  }
+  render();if(bad)toast(bad+' could not be cleared — check your signal and try again.','error');else toast('All exports cleared.','success');
 }
 
 function clearDraft(){
@@ -4782,43 +4828,51 @@ function clearDraft(){
   render();vhUndoBar('Whole week cleared');
 }
 
-function deleteSubmission(){
+async function deleteSubmission(){
   if(!confirm('Delete this submitted timesheet? It will be removed from SharePoint and cannot be recovered.'))return;
   const iso=S.currentWeek;
-  // Remove from local state
+  // SharePoint first — only MY record for this week. Nothing changes here unless that worked.
+  if((await removeFromSP(iso,auth.user?.email))!==true){toast('Could not delete — nothing was changed. Check your signal and try again.','error');return;}
   delete S.weeks[iso];
-  // Remove from localStorage drafts too
   try{const d=JSON.parse(localStorage.getItem('vhts_drafts')||'{}');delete d[iso];localStorage.setItem('vhts_drafts',JSON.stringify(d));}catch(e){}
-  // Remove from SharePoint — only MY record for this week
-  removeFromSP(iso,auth.user?.email);
   initWeeks();render();toast('Timesheet deleted.','success');
 }
 
 function adminDeleteSubmission(iso){
   // Legacy iso-only delete kept for backward compat; deletes ALL records for this week.
   if(!confirm('Delete ALL submissions for this week from SharePoint? This cannot be undone.'))return;
-  delete S.weeks[iso];
-  removeFromSP(iso);
-  updBadge();render();toast('Timesheet deleted.','success');
+  toast('Use the delete button on the timesheet itself.','error');
 }
 
-async function removeFromSP(iso,foremanEmail){
-  const tok=await getTok();if(!tok)return;
-  try{
-    const rGet=await fetch(`https://graph.microsoft.com/v1.0/sites/${SITE_ID}/drive/root:/${SFN}:/content`,{headers:{Authorization:'Bearer '+tok}});
-    if(!rGet.ok)return;
-    const data=await rGet.json();
-    if(!data.submissions)return;
-    const target=(foremanEmail||'').toLowerCase();
-    // Remove keys matching iso (and foreman email if provided — caller almost always provides it now)
-    Object.keys(data.submissions).forEach(k=>{
-      const p=k.split(':');
-      if(p[0]!==iso)return;
-      if(target && (p[1]||'').toLowerCase()!==target)return;
-      delete data.submissions[k];
-    });
-    await fetch(`https://graph.microsoft.com/v1.0/sites/${SITE_ID}/drive/root:/${SFN}:/content`,{method:'PUT',headers:{Authorization:'Bearer '+tok,'Content-Type':'application/json'},body:JSON.stringify(data)});
-  }catch(e){console.error('removeFromSP:',e);}
+async function removeFromSP(iso,foremanEmail,opt){
+  opt=opt||{};
+  const target=String(foremanEmail||(auth.user&&auth.user.email)||'').toLowerCase();
+  if(!iso||!target)return false; // never remove a week for everyone
+  const tok=await getTok();if(!tok)return false;
+  const base=`https://graph.microsoft.com/v1.0/sites/${SITE_ID}/drive/root:/${SFN}`;
+  for(let attempt=0;attempt<4;attempt++){
+    try{
+      const metaR=await fetch(base,{headers:{Authorization:'Bearer '+tok}});
+      if(metaR.status===404)return true;
+      if(!metaR.ok){await new Promise(x=>setTimeout(x,500));continue;}
+      const etag=(await metaR.json()).eTag||null;
+      const rGet=await fetch(base+':/content',{headers:{Authorization:'Bearer '+tok}});
+      if(!rGet.ok){await new Promise(x=>setTimeout(x,500));continue;}
+      const data=await rGet.json();
+      if(!data||typeof data!=='object')continue;
+      if(!data.submissions)return true;
+      const keys=Object.keys(data.submissions).filter(k=>{const p=k.split(':');return p[0]===iso&&(p[1]||'').toLowerCase()===target;});
+      if(!keys.length)return true;
+      if(opt.notApproved&&keys.some(k=>data.submissions[k]&&data.submissions[k].status==='approved'))return 'approved';
+      keys.forEach(k=>{delete data.submissions[k];});
+      const hdrs={Authorization:'Bearer '+tok,'Content-Type':'application/json'};
+      if(etag)hdrs['If-Match']=etag;
+      const put=await fetch(base+':/content',{method:'PUT',headers:hdrs,body:JSON.stringify(data)});
+      if(put.ok)return true;
+      if(put.status!==412)await new Promise(x=>setTimeout(x,500));
+    }catch(e){console.error('removeFromSP:',e);}
+  }
+  return false;
 }
 
 function buildPhaseSettingsSection(){
